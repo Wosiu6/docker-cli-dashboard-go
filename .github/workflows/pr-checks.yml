@@ -1,0 +1,156 @@
+name: PR Checks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+jobs:
+  validate:
+    name: Validate PR
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft == false
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Check PR title
+      uses: amannn/action-semantic-pull-request@v5
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        types: |
+          feat
+          fix
+          docs
+          style
+          refactor
+          perf
+          test
+          chore
+          ci
+        requireScope: false
+
+    - name: Check for breaking changes
+      id: breaking
+      run: |
+        if git log --format=%B origin/${{ github.base_ref }}..HEAD | grep -q "BREAKING CHANGE"; then
+          echo "has_breaking=true" >> $GITHUB_OUTPUT
+        else
+          echo "has_breaking=false" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Comment breaking change warning
+      if: steps.breaking.outputs.has_breaking == 'true'
+      uses: actions/github-script@v7
+      with:
+        script: |
+          github.rest.issues.createComment({
+            issue_number: context.issue.number,
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            body: '⚠️ **Warning**: This PR contains breaking changes!'
+          })
+
+  code-quality:
+    name: Code Quality
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: '1.25'
+
+    - name: Check formatting
+      run: |
+        if [ "$(gofmt -s -l . | wc -l)" -gt 0 ]; then
+          echo "Code is not formatted. Run 'gofmt -s -w .'"
+          gofmt -s -l .
+          exit 1
+        fi
+
+    - name: Run go vet
+      run: go vet ./...
+
+    - name: Run staticcheck
+      uses: dominikh/staticcheck-action@v1
+      with:
+        version: "latest"
+
+    - name: Check for TODO/FIXME
+      run: |
+        todos=$(grep -r "TODO\|FIXME" --include="*.go" --exclude-dir=vendor . || true)
+        if [ -n "$todos" ]; then
+          echo "Found TODO/FIXME comments:"
+          echo "$todos"
+          echo "Please address these before merging."
+        fi
+
+  size-check:
+    name: Binary Size Check
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: '1.25'
+
+    - name: Build binary
+      run: go build -o docky-go .
+
+    - name: Check binary size
+      run: |
+        size=$(stat -f%z docky-go 2>/dev/null || stat -c%s docky-go)
+        echo "Binary size: $size bytes"
+        max_size=$((50 * 1024 * 1024)) # 50MB
+        if [ $size -gt $max_size ]; then
+          echo "Binary size exceeds 50MB!"
+          exit 1
+        fi
+
+  documentation:
+    name: Documentation Check
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Check if README updated
+      run: |
+        if git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -q "\.go$"; then
+          if ! git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -q "README.md\|TESTING.md"; then
+            echo "⚠️ Go files changed but no documentation update"
+            echo "Consider updating README.md or TESTING.md"
+          fi
+        fi
+
+  changelog:
+    name: Changelog Check
+    runs-on: ubuntu-latest
+    if: github.base_ref == 'main'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Check changelog
+      run: |
+        if [ -f "CHANGELOG.md" ]; then
+          if ! git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -q "CHANGELOG.md"; then
+            echo "⚠️ Warning: CHANGELOG.md not updated"
+            echo "Consider adding an entry to CHANGELOG.md"
+          fi
+        fi
